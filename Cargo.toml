@@ -3,10 +3,6 @@ name = "cetz_geometry"
 version = "0.1.0"
 edition = "2024"
 
-[lib]
-name = "cetz_geometry_lib"
-crate-type = ["cdylib", "rlib"]
-
 [dependencies]
 yew = { version = "0.23", features = ["csr"] }
 wasm-bindgen = "0.2"

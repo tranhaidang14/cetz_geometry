@@ -1,4 +1,4 @@
-use cetz_geometry_lib::run;
+use cetz_geometry::run;
 fn main() {
     run();
 }
