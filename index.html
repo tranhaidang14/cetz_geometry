@@ -5,6 +5,87 @@
         <meta name="viewport" content="width=device-width, initial-scale=1" />
         <title>Cetz Geometry</title>
         <link data-trunk rel="css" href="style.css" />
+        <script>
+            window.__cetzImageExportEvent = function (status) {
+                document.body.setAttribute("data-image-export-status", status);
+                window.dispatchEvent(new Event("cetz-image-export-result"));
+            };
+
+            window.__cetzCopyImageToClipboard = function (dataUrl) {
+                (async function () {
+                    try {
+                        if (
+                            !navigator.clipboard ||
+                            !navigator.clipboard.write ||
+                            !window.ClipboardItem
+                        ) {
+                            window.__cetzImageExportEvent("copy-unsupported");
+                            return;
+                        }
+                        const response = await fetch(dataUrl);
+                        const blob = await response.blob();
+                        await navigator.clipboard.write([
+                            new ClipboardItem({ "image/png": blob }),
+                        ]);
+                        window.__cetzImageExportEvent("copied");
+                    } catch (_error) {
+                        window.__cetzImageExportEvent("copy-error");
+                    }
+                })();
+            };
+
+            window.__cetzSaveImageToFile = function (dataUrl, filename) {
+                (async function () {
+                    try {
+                        if (typeof window.showSaveFilePicker !== "function") {
+                            const anchor = document.createElement("a");
+                            anchor.href = dataUrl;
+                            anchor.download = filename;
+                            anchor.click();
+                            window.__cetzImageExportEvent("downloaded");
+                            return;
+                        }
+                        const comma = dataUrl.indexOf(",");
+                        const mime = dataUrl
+                            .slice(5, dataUrl.indexOf(";"))
+                            .trim();
+                        const extension =
+                            filename.indexOf(".") >= 0
+                                ? filename.slice(filename.lastIndexOf("."))
+                                : "";
+                        const types =
+                            mime && extension
+                                ? [
+                                      {
+                                          description: "Image",
+                                          accept: { [mime]: [extension] },
+                                      },
+                                  ]
+                                : undefined;
+                        const options = { suggestedName: filename };
+                        if (types) {
+                            options.types = types;
+                        }
+                        const handle = await window.showSaveFilePicker(options);
+                        if (comma < 0) {
+                            throw new Error("Invalid image data");
+                        }
+                        const response = await fetch(dataUrl);
+                        const blob = await response.blob();
+                        const writable = await handle.createWritable();
+                        await writable.write(blob);
+                        await writable.close();
+                        window.__cetzImageExportEvent("saved");
+                    } catch (error) {
+                        if (error && error.name === "AbortError") {
+                            window.__cetzImageExportEvent("cancelled");
+                        } else {
+                            window.__cetzImageExportEvent("save-error");
+                        }
+                    }
+                })();
+            };
+        </script>
     </head>
     <body></body>
 </html>

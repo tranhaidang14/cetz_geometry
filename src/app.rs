@@ -1,7 +1,7 @@
 //! Yew application shell: UI panels, event handling, and interaction orchestration.
 
-use wasm_bindgen::JsCast;
 use wasm_bindgen::closure::Closure;
+use wasm_bindgen::{JsCast, JsValue};
 use web_sys::{
     DomRect, HtmlCanvasElement, HtmlInputElement, HtmlSelectElement, KeyboardEvent, PointerEvent,
 };
@@ -14,9 +14,178 @@ use crate::geometry::*;
 use crate::models::{
     DashStyle, LabelPosition, LineCap, LineJoin, LineKind, Mode, Point, Shape, ShapeObj,
 };
-use crate::render::draw_canvas;
+use crate::render::{SourceRegion, draw_canvas, render_image_data_url};
 use crate::state::*;
 use crate::style::{format_number, normalize_hex_color, parse_dash_custom};
+
+const IMAGE_EXPORT_MIN_DIMENSION: u32 = 16;
+const IMAGE_EXPORT_MAX_DIMENSION: u32 = 8192;
+const IMAGE_EXPORT_PREVIEW_MAX_EDGE: u32 = 1600;
+const MIN_CROP_FRACTION: f64 = 0.02;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct ExportCrop {
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+}
+
+impl ExportCrop {
+    fn full() -> Self {
+        Self {
+            x: 0.0,
+            y: 0.0,
+            width: 1.0,
+            height: 1.0,
+        }
+    }
+
+    fn is_full(self) -> bool {
+        (self.x).abs() < 1e-6
+            && (self.y).abs() < 1e-6
+            && (self.width - 1.0).abs() < 1e-6
+            && (self.height - 1.0).abs() < 1e-6
+    }
+
+    fn apply_drag(self, handle: CropHandle, dx: f64, dy: f64) -> Self {
+        if handle == CropHandle::Move {
+            let x = (self.x + dx).clamp(0.0, 1.0 - self.width);
+            let y = (self.y + dy).clamp(0.0, 1.0 - self.height);
+            return Self { x, y, ..self };
+        }
+
+        let mut left = self.x;
+        let mut top = self.y;
+        let mut right = self.x + self.width;
+        let mut bottom = self.y + self.height;
+
+        if matches!(
+            handle,
+            CropHandle::West | CropHandle::NorthWest | CropHandle::SouthWest
+        ) {
+            left = (left + dx).clamp(0.0, right - MIN_CROP_FRACTION);
+        }
+        if matches!(
+            handle,
+            CropHandle::East | CropHandle::NorthEast | CropHandle::SouthEast
+        ) {
+            right = (right + dx).clamp(left + MIN_CROP_FRACTION, 1.0);
+        }
+        if matches!(
+            handle,
+            CropHandle::North | CropHandle::NorthWest | CropHandle::NorthEast
+        ) {
+            top = (top + dy).clamp(0.0, bottom - MIN_CROP_FRACTION);
+        }
+        if matches!(
+            handle,
+            CropHandle::South | CropHandle::SouthWest | CropHandle::SouthEast
+        ) {
+            bottom = (bottom + dy).clamp(top + MIN_CROP_FRACTION, 1.0);
+        }
+
+        Self {
+            x: left,
+            y: top,
+            width: right - left,
+            height: bottom - top,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CropHandle {
+    Move,
+    North,
+    South,
+    East,
+    West,
+    NorthWest,
+    NorthEast,
+    SouthWest,
+    SouthEast,
+}
+
+impl CropHandle {
+    fn from_key(key: &str) -> Option<Self> {
+        match key {
+            "move" => Some(Self::Move),
+            "n" => Some(Self::North),
+            "s" => Some(Self::South),
+            "e" => Some(Self::East),
+            "w" => Some(Self::West),
+            "nw" => Some(Self::NorthWest),
+            "ne" => Some(Self::NorthEast),
+            "sw" => Some(Self::SouthWest),
+            "se" => Some(Self::SouthEast),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct CropDragState {
+    handle: CropHandle,
+    start_client_x: f64,
+    start_client_y: f64,
+    layer_width: f64,
+    layer_height: f64,
+    start_crop: ExportCrop,
+}
+
+impl ExportCrop {
+    fn to_source_region(self, source_width: f64, source_height: f64) -> SourceRegion {
+        SourceRegion {
+            x: self.x * source_width,
+            y: self.y * source_height,
+            width: self.width * source_width,
+            height: self.height * source_height,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ImageExportFormat {
+    Png,
+    Jpg,
+}
+
+impl ImageExportFormat {
+    fn key(self) -> &'static str {
+        match self {
+            Self::Png => "png",
+            Self::Jpg => "jpg",
+        }
+    }
+
+    fn from_key(key: &str) -> Option<Self> {
+        match key {
+            "png" => Some(Self::Png),
+            "jpg" | "jpeg" => Some(Self::Jpg),
+            _ => None,
+        }
+    }
+}
+
+fn clamp_image_dimension(value: i64) -> u32 {
+    value.clamp(
+        IMAGE_EXPORT_MIN_DIMENSION as i64,
+        IMAGE_EXPORT_MAX_DIMENSION as i64,
+    ) as u32
+}
+
+fn fit_image_preview(width: u32, height: u32, max_edge: u32) -> (u32, u32) {
+    let longest = width.max(height);
+    if longest <= max_edge || longest == 0 {
+        return (width.max(1), height.max(1));
+    }
+    let scale = max_edge as f64 / longest as f64;
+    (
+        ((width as f64 * scale).round() as u32).max(1),
+        ((height as f64 * scale).round() as u32).max(1),
+    )
+}
 
 fn mode_for_shortcut(key: &str) -> Option<Mode> {
     match key {
@@ -195,6 +364,7 @@ pub fn ToolBar(props: &ToolBarProps) -> Html {
 #[component]
 pub fn App() -> Html {
     let canvas_ref = use_node_ref();
+    let image_export_layer_ref = use_node_ref();
     let points = use_state(Vec::<Option<Point>>::new);
     let shapes = use_state(Vec::<Option<ShapeObj>>::new);
     let mode = use_state(|| Mode::AddPoint);
@@ -209,6 +379,18 @@ pub fn App() -> Html {
     let undo_stack = use_state(Vec::<Snapshot>::new);
     let copy_feedback = use_state(|| false);
     let export_grid = use_state(|| false);
+    let image_export_open = use_state(|| false);
+    let image_export_width = use_state(|| 0_u32);
+    let image_export_height = use_state(|| 0_u32);
+    let image_export_lock_aspect = use_state(|| true);
+    let image_export_aspect_ratio = use_state(|| 0.0_f64);
+    let image_export_format = use_state(|| ImageExportFormat::Png);
+    let image_export_quality = use_state(|| 92_u32);
+    let image_export_grid = use_state(|| false);
+    let image_export_error = use_state(|| None::<String>);
+    let image_export_notice = use_state(|| None::<String>);
+    let image_export_crop = use_state(ExportCrop::full);
+    let image_export_crop_drag = use_state(|| None::<CropDragState>);
     let import_code = use_state(String::new);
     let import_status = use_state(|| None::<(bool, String)>);
 
@@ -227,6 +409,77 @@ pub fn App() -> Html {
                 let _ = window.remove_event_listener_with_callback(
                     "resize",
                     on_resize.as_ref().unchecked_ref(),
+                );
+            }
+        });
+    }
+
+    // Update image export feedback when clipboard or folder-save actions finish.
+    {
+        let image_export_error = image_export_error.clone();
+        let image_export_notice = image_export_notice.clone();
+        use_effect_with((), move |_| {
+            let window = web_sys::window().expect("a browser window should exist");
+            let on_result = Closure::<dyn FnMut(Event)>::new(move |_event: Event| {
+                let Some(body) = web_sys::window()
+                    .and_then(|window| window.document())
+                    .and_then(|document| document.body())
+                else {
+                    return;
+                };
+                let status = body
+                    .get_attribute("data-image-export-status")
+                    .unwrap_or_default();
+                let _ = body.remove_attribute("data-image-export-status");
+                match status.as_str() {
+                    "copied" => {
+                        image_export_error.set(None);
+                        image_export_notice.set(Some("Image copied to clipboard.".to_string()));
+                    }
+                    "copy-error" => {
+                        image_export_notice.set(None);
+                        image_export_error.set(Some(
+                            "Could not copy the image to the clipboard.".to_string(),
+                        ));
+                    }
+                    "copy-unsupported" => {
+                        image_export_notice.set(None);
+                        image_export_error.set(Some(
+                            "Image clipboard copy is not supported by this environment."
+                                .to_string(),
+                        ));
+                    }
+                    "saved" => {
+                        image_export_error.set(None);
+                        image_export_notice
+                            .set(Some("Image saved to the selected folder.".to_string()));
+                    }
+                    "downloaded" => {
+                        image_export_error.set(None);
+                        image_export_notice.set(Some("Image download started.".to_string()));
+                    }
+                    "cancelled" => {
+                        image_export_error.set(None);
+                        image_export_notice.set(Some("Save cancelled.".to_string()));
+                    }
+                    "save-error" => {
+                        image_export_notice.set(None);
+                        image_export_error.set(Some(
+                            "Could not save the image to the selected folder.".to_string(),
+                        ));
+                    }
+                    _ => {}
+                }
+            });
+            let _ = window.add_event_listener_with_callback(
+                "cetz-image-export-result",
+                on_result.as_ref().unchecked_ref(),
+            );
+
+            move || {
+                let _ = window.remove_event_listener_with_callback(
+                    "cetz-image-export-result",
+                    on_result.as_ref().unchecked_ref(),
                 );
             }
         });
@@ -253,7 +506,8 @@ pub fn App() -> Html {
         })
     };
 
-    // Delete selected objects with Delete or Backspace, undo with Ctrl+Z, and switch tools with shortcuts.
+    // Delete selected objects with Delete or Backspace, cancel constructions with Escape,
+    // undo with Ctrl+Z, and switch tools with shortcuts.
     {
         let selection = selection.clone();
         let points = points.clone();
@@ -267,10 +521,18 @@ pub fn App() -> Html {
         let cursor = cursor.clone();
         let mode = mode.clone();
         let on_mode_change = on_mode_change.clone();
+        let image_export_open = image_export_open.clone();
         use_effect_with((), move |_| {
             let window = web_sys::window().expect("a browser window should exist");
             let on_keydown =
                 Closure::<dyn FnMut(KeyboardEvent)>::new(move |event: KeyboardEvent| {
+                    if *image_export_open {
+                        if event.key() == "Escape" {
+                            event.prevent_default();
+                            image_export_open.set(false);
+                        }
+                        return;
+                    }
                     let target_tag = event
                         .target()
                         .and_then(|target| target.dyn_ref::<web_sys::Element>().cloned())
@@ -281,7 +543,18 @@ pub fn App() -> Html {
                     }
                     let target_is_select = target_tag == "SELECT";
                     let key = event.key();
-                    if !target_is_select
+                    let has_pending_construction =
+                        pending.points.iter().any(|point| point.is_some())
+                            || pending.shape.is_some();
+                    if !target_is_select && key == "Escape" && has_pending_construction {
+                        event.prevent_default();
+                        pending.set(Pending::default());
+                        cursor.set(None);
+                        selection_drag_last.set(None);
+                        scale_drag.set(None);
+                        sweep.set(None);
+                        drag_undo_recorded.set(false);
+                    } else if !target_is_select
                         && (event.ctrl_key() || event.meta_key())
                         && !event.shift_key()
                         && key.eq_ignore_ascii_case("z")
@@ -1145,13 +1418,502 @@ pub fn App() -> Html {
         viewport_height,
         *export_grid,
     );
+    let viewport_export_width = clamp_image_dimension(viewport_width.round() as i64);
+    let viewport_export_height = clamp_image_dimension(viewport_height.round() as i64);
+
+    let on_open_image_export = {
+        let image_export_open = image_export_open.clone();
+        let image_export_width = image_export_width.clone();
+        let image_export_height = image_export_height.clone();
+        let image_export_aspect_ratio = image_export_aspect_ratio.clone();
+        let image_export_error = image_export_error.clone();
+        let image_export_notice = image_export_notice.clone();
+        let image_export_crop_drag = image_export_crop_drag.clone();
+        Callback::from(move |_| {
+            if *image_export_width == 0 || *image_export_height == 0 {
+                image_export_width.set(viewport_export_width);
+                image_export_height.set(viewport_export_height);
+                image_export_aspect_ratio
+                    .set(viewport_export_width as f64 / viewport_export_height.max(1) as f64);
+            } else if *image_export_aspect_ratio <= 0.0 {
+                image_export_aspect_ratio
+                    .set(*image_export_width as f64 / (*image_export_height).max(1) as f64);
+            }
+            image_export_error.set(None);
+            image_export_notice.set(None);
+            image_export_crop_drag.set(None);
+            image_export_open.set(true);
+        })
+    };
+
+    let on_close_image_export = {
+        let image_export_open = image_export_open.clone();
+        let image_export_crop_drag = image_export_crop_drag.clone();
+        Callback::from(move |_| {
+            image_export_crop_drag.set(None);
+            image_export_open.set(false);
+        })
+    };
+
+    let on_image_export_dialog_click = Callback::from(|event: web_sys::MouseEvent| {
+        event.stop_propagation();
+    });
+
+    let on_image_width_input = {
+        let width = image_export_width.clone();
+        let height = image_export_height.clone();
+        let lock_aspect = image_export_lock_aspect.clone();
+        let aspect_ratio = image_export_aspect_ratio.clone();
+        Callback::from(move |event: web_sys::InputEvent| {
+            let Some(input) = event.target_dyn_into::<HtmlInputElement>() else {
+                return;
+            };
+            let Ok(parsed) = input.value().trim().parse::<i64>() else {
+                return;
+            };
+            if !(IMAGE_EXPORT_MIN_DIMENSION as i64..=IMAGE_EXPORT_MAX_DIMENSION as i64)
+                .contains(&parsed)
+            {
+                return;
+            }
+            let next_width = parsed as u32;
+            if *lock_aspect {
+                let ratio = if *aspect_ratio > 0.0 {
+                    *aspect_ratio
+                } else {
+                    viewport_export_width as f64 / viewport_export_height.max(1) as f64
+                };
+                let next_height = (next_width as f64 / ratio).round() as i64;
+                height.set(clamp_image_dimension(next_height));
+            }
+            width.set(next_width);
+        })
+    };
+
+    let on_image_width_change = {
+        let width = image_export_width.clone();
+        let height = image_export_height.clone();
+        let lock_aspect = image_export_lock_aspect.clone();
+        let aspect_ratio = image_export_aspect_ratio.clone();
+        Callback::from(move |event: Event| {
+            let Some(input) = event.target_dyn_into::<HtmlInputElement>() else {
+                return;
+            };
+            let parsed = input.value().trim().parse::<i64>().unwrap_or(*width as i64);
+            let next_width = clamp_image_dimension(parsed);
+            if *lock_aspect {
+                let ratio = if *aspect_ratio > 0.0 {
+                    *aspect_ratio
+                } else {
+                    viewport_export_width as f64 / viewport_export_height.max(1) as f64
+                };
+                let next_height = (next_width as f64 / ratio).round() as i64;
+                height.set(clamp_image_dimension(next_height));
+            }
+            width.set(next_width);
+            input.set_value(&next_width.to_string());
+        })
+    };
+
+    let on_image_height_input = {
+        let width = image_export_width.clone();
+        let height = image_export_height.clone();
+        let lock_aspect = image_export_lock_aspect.clone();
+        let aspect_ratio = image_export_aspect_ratio.clone();
+        Callback::from(move |event: web_sys::InputEvent| {
+            let Some(input) = event.target_dyn_into::<HtmlInputElement>() else {
+                return;
+            };
+            let Ok(parsed) = input.value().trim().parse::<i64>() else {
+                return;
+            };
+            if !(IMAGE_EXPORT_MIN_DIMENSION as i64..=IMAGE_EXPORT_MAX_DIMENSION as i64)
+                .contains(&parsed)
+            {
+                return;
+            }
+            let next_height = parsed as u32;
+            if *lock_aspect {
+                let ratio = if *aspect_ratio > 0.0 {
+                    *aspect_ratio
+                } else {
+                    viewport_export_width as f64 / viewport_export_height.max(1) as f64
+                };
+                let next_width = (next_height as f64 * ratio).round() as i64;
+                width.set(clamp_image_dimension(next_width));
+            }
+            height.set(next_height);
+        })
+    };
+
+    let on_image_height_change = {
+        let width = image_export_width.clone();
+        let height = image_export_height.clone();
+        let lock_aspect = image_export_lock_aspect.clone();
+        let aspect_ratio = image_export_aspect_ratio.clone();
+        Callback::from(move |event: Event| {
+            let Some(input) = event.target_dyn_into::<HtmlInputElement>() else {
+                return;
+            };
+            let parsed = input
+                .value()
+                .trim()
+                .parse::<i64>()
+                .unwrap_or(*height as i64);
+            let next_height = clamp_image_dimension(parsed);
+            if *lock_aspect {
+                let ratio = if *aspect_ratio > 0.0 {
+                    *aspect_ratio
+                } else {
+                    viewport_export_width as f64 / viewport_export_height.max(1) as f64
+                };
+                let next_width = (next_height as f64 * ratio).round() as i64;
+                width.set(clamp_image_dimension(next_width));
+            }
+            height.set(next_height);
+            input.set_value(&next_height.to_string());
+        })
+    };
+
+    let on_image_aspect_change = {
+        let width = image_export_width.clone();
+        let height = image_export_height.clone();
+        let aspect_ratio = image_export_aspect_ratio.clone();
+        let lock_aspect = image_export_lock_aspect.clone();
+        Callback::from(move |event: Event| {
+            let Some(input) = event.target_dyn_into::<HtmlInputElement>() else {
+                return;
+            };
+            if input.checked() {
+                aspect_ratio.set((*width).max(1) as f64 / (*height).max(1) as f64);
+            }
+            lock_aspect.set(input.checked());
+        })
+    };
+
+    let on_image_preset_change = {
+        let width = image_export_width.clone();
+        let height = image_export_height.clone();
+        let aspect_ratio = image_export_aspect_ratio.clone();
+        Callback::from(move |event: Event| {
+            let Some(select) = event.target_dyn_into::<HtmlSelectElement>() else {
+                return;
+            };
+            let dimensions = match select.value().as_str() {
+                "canvas" => Some((viewport_export_width, viewport_export_height)),
+                "hd" => Some((1280, 720)),
+                "fhd" => Some((1920, 1080)),
+                "qhd" => Some((2560, 1440)),
+                "uhd" => Some((3840, 2160)),
+                _ => None,
+            };
+            if let Some((next_width, next_height)) = dimensions {
+                let next_width = clamp_image_dimension(next_width as i64);
+                let next_height = clamp_image_dimension(next_height as i64);
+                width.set(next_width);
+                height.set(next_height);
+                aspect_ratio.set(next_width as f64 / next_height.max(1) as f64);
+            }
+        })
+    };
+
+    let on_image_format_change = {
+        let format = image_export_format.clone();
+        Callback::from(move |event: Event| {
+            let Some(select) = event.target_dyn_into::<HtmlSelectElement>() else {
+                return;
+            };
+            if let Some(next_format) = ImageExportFormat::from_key(&select.value()) {
+                format.set(next_format);
+            }
+        })
+    };
+
+    let on_image_quality_input = {
+        let quality = image_export_quality.clone();
+        Callback::from(move |event: web_sys::InputEvent| {
+            let Some(input) = event.target_dyn_into::<HtmlInputElement>() else {
+                return;
+            };
+            if let Ok(value) = input.value().parse::<u32>() {
+                quality.set(value.clamp(1, 100));
+            }
+        })
+    };
+
+    let on_image_grid_change = {
+        let image_export_grid = image_export_grid.clone();
+        Callback::from(move |event: Event| {
+            let Some(input) = event.target_dyn_into::<HtmlInputElement>() else {
+                return;
+            };
+            image_export_grid.set(input.checked());
+        })
+    };
+
+    let on_reset_image_crop = {
+        let image_export_crop = image_export_crop.clone();
+        let image_export_crop_drag = image_export_crop_drag.clone();
+        Callback::from(move |_| {
+            image_export_crop_drag.set(None);
+            image_export_crop.set(ExportCrop::full());
+        })
+    };
+
+    let on_image_crop_pointer_down = {
+        let image_export_layer_ref = image_export_layer_ref.clone();
+        let image_export_crop = image_export_crop.clone();
+        let image_export_crop_drag = image_export_crop_drag.clone();
+        Callback::from(move |event: web_sys::PointerEvent| {
+            if event.button() != 0 {
+                return;
+            }
+            let Some(target) = event
+                .target()
+                .and_then(|target| target.dyn_into::<web_sys::Element>().ok())
+            else {
+                return;
+            };
+            let Some(handle) = target
+                .get_attribute("data-crop-handle")
+                .and_then(|key| CropHandle::from_key(&key))
+            else {
+                return;
+            };
+            let Some(layer) = image_export_layer_ref.cast::<web_sys::HtmlElement>() else {
+                return;
+            };
+            let rect = layer.get_bounding_client_rect();
+            if rect.width() <= 0.0 || rect.height() <= 0.0 {
+                return;
+            }
+            event.prevent_default();
+            event.stop_propagation();
+            let _ = layer.set_pointer_capture(event.pointer_id());
+            image_export_crop_drag.set(Some(CropDragState {
+                handle,
+                start_client_x: event.client_x() as f64,
+                start_client_y: event.client_y() as f64,
+                layer_width: rect.width(),
+                layer_height: rect.height(),
+                start_crop: *image_export_crop,
+            }));
+        })
+    };
+
+    let on_image_crop_pointer_move = {
+        let image_export_crop = image_export_crop.clone();
+        let image_export_crop_drag = image_export_crop_drag.clone();
+        Callback::from(move |event: web_sys::PointerEvent| {
+            let Some(drag) = *image_export_crop_drag else {
+                return;
+            };
+            event.prevent_default();
+            let dx = (event.client_x() as f64 - drag.start_client_x) / drag.layer_width;
+            let dy = (event.client_y() as f64 - drag.start_client_y) / drag.layer_height;
+            let next_crop = drag.start_crop.apply_drag(drag.handle, dx, dy);
+            if next_crop != *image_export_crop {
+                image_export_crop.set(next_crop);
+            }
+        })
+    };
+
+    let on_image_crop_pointer_up = {
+        let image_export_layer_ref = image_export_layer_ref.clone();
+        let image_export_crop_drag = image_export_crop_drag.clone();
+        Callback::from(move |event: web_sys::PointerEvent| {
+            if image_export_crop_drag.is_none() {
+                return;
+            }
+            if let Some(layer) = image_export_layer_ref.cast::<web_sys::HtmlElement>() {
+                let _ = layer.release_pointer_capture(event.pointer_id());
+            }
+            image_export_crop_drag.set(None);
+        })
+    };
+
+    let on_copy_image = {
+        let points = points.clone();
+        let shapes = shapes.clone();
+        let width = image_export_width.clone();
+        let height = image_export_height.clone();
+        let image_export_grid = image_export_grid.clone();
+        let image_export_crop = image_export_crop.clone();
+        let image_export_error = image_export_error.clone();
+        let image_export_notice = image_export_notice.clone();
+        Callback::from(move |_| {
+            let output_width = clamp_image_dimension(*width as i64);
+            let output_height = clamp_image_dimension(*height as i64);
+            let region = image_export_crop.to_source_region(viewport_width, viewport_height);
+            let Some(data_url) = render_image_data_url(
+                &points,
+                &shapes,
+                viewport_width,
+                viewport_height,
+                region,
+                output_width,
+                output_height,
+                "png",
+                1.0,
+                *image_export_grid,
+            ) else {
+                image_export_notice.set(None);
+                image_export_error.set(Some(
+                    "Could not generate the image. Try a smaller output size.".to_string(),
+                ));
+                return;
+            };
+            let Some(window) = web_sys::window() else {
+                image_export_notice.set(None);
+                image_export_error.set(Some("Could not access the clipboard.".to_string()));
+                return;
+            };
+            let desktop_handled =
+                js_sys::Reflect::get(&window, &JsValue::from_str("__cetzDesktopCopyImage"))
+                    .ok()
+                    .and_then(|bridge| bridge.dyn_into::<js_sys::Function>().ok())
+                    .and_then(|function| {
+                        function
+                            .call1(&JsValue::UNDEFINED, &JsValue::from_str(&data_url))
+                            .ok()
+                    })
+                    .and_then(|result| result.as_bool())
+                    .unwrap_or(false);
+            image_export_error.set(None);
+            image_export_notice.set(Some("Copying image to clipboard…".to_string()));
+            if desktop_handled {
+                return;
+            }
+            let copied =
+                js_sys::Reflect::get(&window, &JsValue::from_str("__cetzCopyImageToClipboard"))
+                    .ok()
+                    .and_then(|helper| helper.dyn_into::<js_sys::Function>().ok())
+                    .is_some_and(|function| {
+                        function
+                            .call1(&JsValue::UNDEFINED, &JsValue::from_str(&data_url))
+                            .is_ok()
+                    });
+            if !copied {
+                image_export_notice.set(None);
+                image_export_error.set(Some(
+                    "Image clipboard copy is not available in this environment.".to_string(),
+                ));
+            }
+        })
+    };
+
+    let on_save_image = {
+        let points = points.clone();
+        let shapes = shapes.clone();
+        let width = image_export_width.clone();
+        let height = image_export_height.clone();
+        let format = image_export_format.clone();
+        let quality = image_export_quality.clone();
+        let image_export_grid = image_export_grid.clone();
+        let image_export_crop = image_export_crop.clone();
+        let image_export_error = image_export_error.clone();
+        let image_export_notice = image_export_notice.clone();
+        Callback::from(move |_| {
+            let output_width = clamp_image_dimension(*width as i64);
+            let output_height = clamp_image_dimension(*height as i64);
+            let output_format = *format;
+            let region = image_export_crop.to_source_region(viewport_width, viewport_height);
+            let Some(data_url) = render_image_data_url(
+                &points,
+                &shapes,
+                viewport_width,
+                viewport_height,
+                region,
+                output_width,
+                output_height,
+                output_format.key(),
+                *quality as f64 / 100.0,
+                *image_export_grid,
+            ) else {
+                image_export_notice.set(None);
+                image_export_error.set(Some(
+                    "Could not generate the image. Try a smaller output size.".to_string(),
+                ));
+                return;
+            };
+            let filename = format!("cetz-drawing.{}", output_format.key());
+            let Some(window) = web_sys::window() else {
+                image_export_notice.set(None);
+                image_export_error.set(Some("Could not open the save dialog.".to_string()));
+                return;
+            };
+            let saved_by_desktop =
+                js_sys::Reflect::get(&window, &JsValue::from_str("__cetzDesktopSaveImageFile"))
+                    .ok()
+                    .and_then(|bridge| bridge.dyn_into::<js_sys::Function>().ok())
+                    .and_then(|function| {
+                        function
+                            .call2(
+                                &JsValue::UNDEFINED,
+                                &JsValue::from_str(&filename),
+                                &JsValue::from_str(&data_url),
+                            )
+                            .ok()
+                    })
+                    .and_then(|result| result.as_bool())
+                    .unwrap_or(false);
+            if saved_by_desktop {
+                image_export_error.set(None);
+                image_export_notice.set(Some(
+                    "Choose a destination folder for the image…".to_string(),
+                ));
+                return;
+            }
+            image_export_error.set(None);
+            image_export_notice.set(Some("Preparing image save…".to_string()));
+            let browser_handled =
+                js_sys::Reflect::get(&window, &JsValue::from_str("__cetzSaveImageToFile"))
+                    .ok()
+                    .and_then(|helper| helper.dyn_into::<js_sys::Function>().ok())
+                    .is_some_and(|function| {
+                        function
+                            .call2(
+                                &JsValue::UNDEFINED,
+                                &JsValue::from_str(&data_url),
+                                &JsValue::from_str(&filename),
+                            )
+                            .is_ok()
+                    });
+            if browser_handled {
+                return;
+            }
+            if let Some(document) = window.document() {
+                if let Ok(element) = document.create_element("a") {
+                    if let Ok(anchor) = element.dyn_into::<web_sys::HtmlAnchorElement>() {
+                        anchor.set_href(&data_url);
+                        anchor.set_download(&filename);
+                        anchor.click();
+                    }
+                }
+            }
+            image_export_notice.set(Some("Image download started.".to_string()));
+        })
+    };
 
     let on_copy_export = {
         let export_code = export_code.clone();
         let copy_feedback = copy_feedback.clone();
         Callback::from(move |_| {
             if let Some(window) = web_sys::window() {
-                let _ = window.navigator().clipboard().write_text(&export_code);
+                let copied_by_desktop =
+                    js_sys::Reflect::get(&window, &JsValue::from_str("__cetzDesktopCopyText"))
+                        .ok()
+                        .and_then(|bridge| bridge.dyn_into::<js_sys::Function>().ok())
+                        .and_then(|function| {
+                            function
+                                .call1(&JsValue::UNDEFINED, &JsValue::from_str(&export_code))
+                                .ok()
+                        })
+                        .and_then(|result| result.as_bool())
+                        .unwrap_or(false);
+                if !copied_by_desktop {
+                    let _ = window.navigator().clipboard().write_text(&export_code);
+                }
                 copy_feedback.set(true);
             }
         })
@@ -1161,6 +1923,24 @@ pub fn App() -> Html {
         let export_code = export_code.clone();
         Callback::from(move |_| {
             if let Some(window) = web_sys::window() {
+                let saved_by_desktop =
+                    js_sys::Reflect::get(&window, &JsValue::from_str("__cetzDesktopSaveFile"))
+                        .ok()
+                        .and_then(|bridge| bridge.dyn_into::<js_sys::Function>().ok())
+                        .and_then(|function| {
+                            function
+                                .call2(
+                                    &JsValue::UNDEFINED,
+                                    &JsValue::from_str("cetz-drawing.typ"),
+                                    &JsValue::from_str(&export_code),
+                                )
+                                .ok()
+                        })
+                        .and_then(|result| result.as_bool())
+                        .unwrap_or(false);
+                if saved_by_desktop {
+                    return;
+                }
                 if let Some(document) = window.document() {
                     if let Ok(element) = document.create_element("a") {
                         if let Ok(anchor) = element.dyn_into::<web_sys::HtmlAnchorElement>() {
@@ -1508,6 +2288,364 @@ pub fn App() -> Html {
     let can_make_convex_polygon =
         convex_hull_indices(&points, &current_selection.points).len() >= 3;
 
+    let image_export_display_width = if *image_export_width == 0 {
+        viewport_export_width
+    } else {
+        (*image_export_width).clamp(IMAGE_EXPORT_MIN_DIMENSION, IMAGE_EXPORT_MAX_DIMENSION)
+    };
+    let image_export_display_height = if *image_export_height == 0 {
+        viewport_export_height
+    } else {
+        (*image_export_height).clamp(IMAGE_EXPORT_MIN_DIMENSION, IMAGE_EXPORT_MAX_DIMENSION)
+    };
+    let image_export_preset = if (image_export_display_width, image_export_display_height)
+        == (viewport_export_width, viewport_export_height)
+    {
+        "canvas"
+    } else {
+        match (image_export_display_width, image_export_display_height) {
+            (1280, 720) => "hd",
+            (1920, 1080) => "fhd",
+            (2560, 1440) => "qhd",
+            (3840, 2160) => "uhd",
+            _ => "custom",
+        }
+    };
+    let image_export_format_key = (*image_export_format).key();
+    let image_export_is_jpg = *image_export_format == ImageExportFormat::Jpg;
+    let image_export_crop_value = *image_export_crop;
+    let crop_px_x = image_export_crop_value.x * viewport_width;
+    let crop_px_y = image_export_crop_value.y * viewport_height;
+    let crop_px_width = image_export_crop_value.width * viewport_width;
+    let crop_px_height = image_export_crop_value.height * viewport_height;
+    let crop_box_style = format!(
+        "left: {:.4}%; top: {:.4}%; width: {:.4}%; height: {:.4}%;",
+        image_export_crop_value.x * 100.0,
+        image_export_crop_value.y * 100.0,
+        image_export_crop_value.width * 100.0,
+        image_export_crop_value.height * 100.0,
+    );
+    let image_export_crop_is_full = image_export_crop_value.is_full();
+    let crop_aspect = crop_px_width / crop_px_height.max(1e-6);
+    let output_aspect =
+        image_export_display_width as f64 / image_export_display_height.max(1) as f64;
+    let image_export_aspect_mismatch =
+        (crop_aspect - output_aspect).abs() / crop_aspect.max(1e-6) > 0.01;
+    let image_export_preview = use_memo(
+        (
+            *image_export_open,
+            (*points).clone(),
+            (*shapes).clone(),
+            viewport_width,
+            viewport_height,
+            image_export_format_key,
+            *image_export_quality,
+            *image_export_grid,
+        ),
+        |deps| {
+            if !deps.0 {
+                return None;
+            }
+            let source_width = deps.3;
+            let source_height = deps.4;
+            let (preview_width, preview_height) = fit_image_preview(
+                source_width.round().max(1.0) as u32,
+                source_height.round().max(1.0) as u32,
+                IMAGE_EXPORT_PREVIEW_MAX_EDGE,
+            );
+            render_image_data_url(
+                &deps.1,
+                &deps.2,
+                source_width,
+                source_height,
+                SourceRegion {
+                    x: 0.0,
+                    y: 0.0,
+                    width: source_width,
+                    height: source_height,
+                },
+                preview_width,
+                preview_height,
+                deps.5,
+                deps.6 as f64 / 100.0,
+                deps.7,
+            )
+        },
+    );
+    let image_export_modal = if *image_export_open {
+        let preview = if let Some(url) = image_export_preview.as_ref() {
+            html! {
+                <div class="image-export-crop-stage">
+                    <img class="image-export-preview" src={url.clone()} alt="Canvas preview" />
+                    <div
+                        ref={image_export_layer_ref.clone()}
+                        class="image-export-crop-layer"
+                        onpointerdown={on_image_crop_pointer_down}
+                        onpointermove={on_image_crop_pointer_move}
+                        onpointerup={on_image_crop_pointer_up.clone()}
+                        onpointercancel={on_image_crop_pointer_up}
+                    >
+                        <div
+                            class="image-export-crop-box"
+                            style={crop_box_style.clone()}
+                            data-crop-handle="move"
+                        >
+                            <div class="image-export-crop-handle handle-nw" data-crop-handle="nw"></div>
+                            <div class="image-export-crop-handle handle-n" data-crop-handle="n"></div>
+                            <div class="image-export-crop-handle handle-ne" data-crop-handle="ne"></div>
+                            <div class="image-export-crop-handle handle-e" data-crop-handle="e"></div>
+                            <div class="image-export-crop-handle handle-se" data-crop-handle="se"></div>
+                            <div class="image-export-crop-handle handle-s" data-crop-handle="s"></div>
+                            <div class="image-export-crop-handle handle-sw" data-crop-handle="sw"></div>
+                            <div class="image-export-crop-handle handle-w" data-crop-handle="w"></div>
+                        </div>
+                    </div>
+                </div>
+            }
+        } else {
+            html! {
+                <div class="image-export-preview-empty">
+                    {"Preview unavailable for these settings."}
+                </div>
+            }
+        };
+        let format_label = if image_export_is_jpg { "JPG" } else { "PNG" };
+        let quality_display = format!("{}%", *image_export_quality);
+        let error_section = match &*image_export_error {
+            Some(message) => html! {
+                <p class="image-export-error">{message.clone()}</p>
+            },
+            None => html! {},
+        };
+        let notice_section = match &*image_export_notice {
+            Some(message) => html! {
+                <p class="image-export-notice">{message.clone()}</p>
+            },
+            None => html! {},
+        };
+        let aspect_warning = if image_export_aspect_mismatch {
+            html! {
+                <p class="image-export-warning">
+                    {"Crop and output aspect ratios differ; the cropped region will be stretched to the output size."}
+                </p>
+            }
+        } else {
+            html! {}
+        };
+        let preview_note =
+            "Drag the box to move the export region, or drag its handles to resize it.";
+        html! {
+            <div class="modal-backdrop" onclick={on_close_image_export.clone()}>
+                <div
+                    class="image-export-modal"
+                    role="dialog"
+                    aria-modal="true"
+                    aria-labelledby="image-export-title"
+                    onclick={on_image_export_dialog_click}
+                >
+                    <div class="image-export-header">
+                        <div>
+                            <h2 id="image-export-title" class="image-export-title">
+                                {"Export Image"}
+                            </h2>
+                            <p class="panel-note">
+                                {"Choose the canvas region, then copy the image to the clipboard or save it to a folder."}
+                            </p>
+                        </div>
+                        <button
+                            type="button"
+                            class="image-export-close"
+                            aria-label="Close image export"
+                            onclick={on_close_image_export.clone()}
+                        >
+                            {"×"}
+                        </button>
+                    </div>
+                    <div class="image-export-body">
+                        <div class="image-export-preview-pane">
+                            <div class="image-export-preview-frame">
+                                {preview}
+                            </div>
+                            <div class="image-export-summary">
+                                {format!(
+                                    "Crop region: {:.0}, {:.0} · {:.0} × {:.0} px",
+                                    crop_px_x,
+                                    crop_px_y,
+                                    crop_px_width,
+                                    crop_px_height
+                                )}
+                            </div>
+                            <div class="image-export-summary secondary">
+                                {format!(
+                                    "Output: {} × {} px · {} · cetz-drawing.{}",
+                                    image_export_display_width,
+                                    image_export_display_height,
+                                    format_label,
+                                    image_export_format_key
+                                )}
+                            </div>
+                            {aspect_warning}
+                            <p class="image-export-preview-note">{preview_note}</p>
+                        </div>
+                        <div class="image-export-controls">
+                            <div class="image-export-control-group">
+                                <div class="panel-group-title">{"Size & Resolution"}</div>
+                                <label class="field">
+                                    <span class="field-label">{"Preset"}</span>
+                                    <select
+                                        class="field-select"
+                                        key={format!("image-export-preset-{}", image_export_preset)}
+                                        onchange={on_image_preset_change}
+                                    >
+                                        <option value="canvas" selected={image_export_preset == "canvas"}>
+                                            {format!(
+                                                "Canvas ({}×{})",
+                                                viewport_export_width, viewport_export_height
+                                            )}
+                                        </option>
+                                        <option value="hd" selected={image_export_preset == "hd"}>
+                                            {"HD (1280×720)"}
+                                        </option>
+                                        <option value="fhd" selected={image_export_preset == "fhd"}>
+                                            {"Full HD (1920×1080)"}
+                                        </option>
+                                        <option value="qhd" selected={image_export_preset == "qhd"}>
+                                            {"QHD (2560×1440)"}
+                                        </option>
+                                        <option value="uhd" selected={image_export_preset == "uhd"}>
+                                            {"4K UHD (3840×2160)"}
+                                        </option>
+                                        <option value="custom" selected={image_export_preset == "custom"}>
+                                            {"Custom"}
+                                        </option>
+                                    </select>
+                                </label>
+                                <label class="field">
+                                    <span class="field-label">{"Width (px)"}</span>
+                                    <input
+                                        class="field-input"
+                                        type="number"
+                                        min={IMAGE_EXPORT_MIN_DIMENSION.to_string()}
+                                        max={IMAGE_EXPORT_MAX_DIMENSION.to_string()}
+                                        step="1"
+                                        value={image_export_display_width.to_string()}
+                                        oninput={on_image_width_input}
+                                        onchange={on_image_width_change}
+                                    />
+                                </label>
+                                <label class="field">
+                                    <span class="field-label">{"Height (px)"}</span>
+                                    <input
+                                        class="field-input"
+                                        type="number"
+                                        min={IMAGE_EXPORT_MIN_DIMENSION.to_string()}
+                                        max={IMAGE_EXPORT_MAX_DIMENSION.to_string()}
+                                        step="1"
+                                        value={image_export_display_height.to_string()}
+                                        oninput={on_image_height_input}
+                                        onchange={on_image_height_change}
+                                    />
+                                </label>
+                                <label class="field field-checkbox">
+                                    <input
+                                        type="checkbox"
+                                        checked={*image_export_lock_aspect}
+                                        onchange={on_image_aspect_change}
+                                    />
+                                    <span class="field-label">{"Lock aspect ratio"}</span>
+                                </label>
+                            </div>
+                            <div class="image-export-control-group">
+                                <div class="panel-group-title">{"File Type"}</div>
+                                <label class="field">
+                                    <span class="field-label">{"Format"}</span>
+                                    <select
+                                        class="field-select"
+                                        key={format!(
+                                            "image-export-format-{}",
+                                            image_export_format_key
+                                        )}
+                                        onchange={on_image_format_change}
+                                    >
+                                        <option value="png" selected={!image_export_is_jpg}>
+                                            {"PNG (lossless)"}
+                                        </option>
+                                        <option value="jpg" selected={image_export_is_jpg}>
+                                            {"JPG (smaller)"}
+                                        </option>
+                                    </select>
+                                </label>
+                                <label class="field">
+                                    <span class="field-label">{"Quality"}</span>
+                                    <input
+                                        class="field-range"
+                                        type="range"
+                                        min="1"
+                                        max="100"
+                                        step="1"
+                                        value={(*image_export_quality).to_string()}
+                                        disabled={!image_export_is_jpg}
+                                        oninput={on_image_quality_input}
+                                    />
+                                    <span class="field-value">{quality_display}</span>
+                                </label>
+                                <p class="panel-note">
+                                    {"JPG uses the quality setting above; PNG is lossless."}
+                                </p>
+                            </div>
+                            <div class="image-export-control-group">
+                                <div class="panel-group-title">{"Options"}</div>
+                                <label class="field field-checkbox">
+                                    <input
+                                        type="checkbox"
+                                        checked={*image_export_grid}
+                                        onchange={on_image_grid_change}
+                                    />
+                                    <span class="field-label">{"Include dashed grid"}</span>
+                                </label>
+                                <button
+                                    type="button"
+                                    class="panel-button secondary"
+                                    disabled={image_export_crop_is_full}
+                                    onclick={on_reset_image_crop}
+                                >
+                                    {"Reset Crop"}
+                                </button>
+                            </div>
+                            {error_section}
+                            {notice_section}
+                            <div class="image-export-actions">
+                                <button
+                                    type="button"
+                                    class="panel-button"
+                                    onclick={on_save_image}
+                                >
+                                    {"Save to Folder…"}
+                                </button>
+                                <button
+                                    type="button"
+                                    class="panel-button secondary"
+                                    onclick={on_copy_image}
+                                >
+                                    {"Copy to Clipboard"}
+                                </button>
+                                <button
+                                    type="button"
+                                    class="panel-button secondary"
+                                    onclick={on_close_image_export.clone()}
+                                >
+                                    {"Cancel"}
+                                </button>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+            </div>
+        }
+    } else {
+        html! {}
+    };
+
     html! {
         <div class="app">
             <canvas
@@ -1564,6 +2702,17 @@ pub fn App() -> Html {
                     <pre class="export-code">{export_code}</pre>
                 </section>
                 <section class="panel-section">
+                    <h2 class="panel-title">{"Image Export"}</h2>
+                    <p class="panel-note">
+                        {"Open a preview window to export the canvas as a PNG or JPG image."}
+                    </p>
+                    <div class="export-actions">
+                        <button type="button" class="panel-button" onclick={on_open_image_export}>
+                            {"Export Image…"}
+                        </button>
+                    </div>
+                </section>
+                <section class="panel-section">
                     <h2 class="panel-title">{"Import from CeTZ"}</h2>
                     <p class="panel-note">
                         {"Paste CeTZ/Typst code to load its points, lines, circles, styles, and labels. Importing replaces the current canvas (undo with Ctrl+Z)."}
@@ -1588,6 +2737,7 @@ pub fn App() -> Html {
                     {import_status_section}
                 </section>
             </aside>
+            {image_export_modal}
         </div>
     }
 }

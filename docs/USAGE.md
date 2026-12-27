@@ -26,6 +26,8 @@ Click two distinct points to construct their perpendicular bisector as an infini
 ### Angle Bisector
 Click three points: a point on one arm, the vertex, and a point on the other arm. The construction references all three points and updates when they move.
 
+In any construction tool, press `Escape` to cancel the current construction and clear all currently selected construction points.
+
 ### Circle
 Click the center point and then a point on the circle. The circle is stored by center/through point references, so moving either point updates its radius.
 
@@ -66,8 +68,29 @@ Every geometry-changing action pushes a snapshot of the full drawing. `Ctrl+Z` o
 The **CeTZ Export** panel shows generated Typst code for the current drawing:
 
 - **Copy Code** copies it to the clipboard.
-- **Download .typ** downloads `cetz-drawing.typ`.
+- **Download .typ** downloads `cetz-drawing.typ` (in the wry desktop app this saves directly to `~/Downloads/cetz-drawing.typ`).
 - **Include dashed grid** adds a dashed grid covering the grid-aligned bounding area of visible objects. The grid is clipped to the canvas and omitted when there are no visible objects or the visible bounds collapse. Infinite lines span the canvas, so they cause the grid to cover the full canvas.
+
+## Image export
+
+Click **Export Image…** in the **Image Export** panel to open the preview window. The dialog renders a live preview of the current canvas and lets you configure:
+
+- **Crop region**: drag the highlighted box on the preview to move it, or drag its eight handles to resize it. **Reset Crop** restores the full canvas.
+- **Resolution preset**: Canvas (current viewport), HD 1280×720, Full HD 1920×1080, QHD 2560×1440, 4K UHD 3840×2160, or Custom.
+- **Width / Height**: custom output size from 16×16 to 8192×8192 pixels.
+- **Lock aspect ratio**: keeps width and height proportional while editing either field.
+- **Format**: PNG (lossless) or JPG (smaller).
+- **Quality**: JPG compression quality from 1% to 100% (disabled for PNG).
+- **Include dashed grid**: includes the canvas dashed grid in the exported image.
+
+The preview reflects the current drawing, chosen crop region, size/aspect ratio, file type, quality, and grid setting. If the crop and output aspect ratios differ, the cropped region is stretched to the chosen output dimensions and a warning is shown. Large outputs show a scaled-down preview, while the exported image is rendered from the selected source region at the full output resolution.
+
+The dialog offers two actions and never writes files automatically:
+
+- **Copy to Clipboard**: renders the selected crop as a PNG and copies it to the system clipboard. In the desktop app this uses the native clipboard; in supported browsers it uses the asynchronous Clipboard API.
+- **Save to Folder…**: renders the selected crop in the chosen PNG/JPG format. In the desktop app a native folder picker opens and the image is saved there as `cetz-drawing.png` or `cetz-drawing.jpg`. In browsers that support the File System Access API a save dialog lets you choose the location and filename; other browsers start a normal download. Cancelling the dialog leaves the export window open.
+
+Editor selection highlights and overlays are excluded from both copied and saved images.
 
 ## CeTZ import
 

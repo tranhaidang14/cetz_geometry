@@ -1,0 +1,15 @@
+[package]
+name = "cetz_geometry_desktop"
+version = "0.1.0"
+edition = "2024"
+description = "Desktop wrapper for Cetz Geometry using wry"
+
+[dependencies]
+arboard = { version = "3.7", features = ["wayland-data-control"] }
+base64 = "0.22"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
+rfd = "0.18"
+tao = "0.38"
+wry = "0.58.2"
+
+[build-dependencies]

@@ -109,6 +109,252 @@ pub(crate) fn draw_dashed_grid(ctx: &CanvasRenderingContext2d, width: f64, heigh
     reset_stroke_context(ctx);
 }
 
+fn draw_background_and_shapes(
+    ctx: &CanvasRenderingContext2d,
+    points: &[Option<Point>],
+    shapes: &[Option<ShapeObj>],
+    width: f64,
+    height: f64,
+    selection: &Selection,
+    pending: Pending,
+    include_grid: bool,
+) {
+    ctx.set_fill_style_str("#f8fafc");
+    let _ = ctx.fill_rect(0.0, 0.0, width, height);
+    if include_grid {
+        draw_dashed_grid(ctx, width, height);
+    }
+
+    // Draw committed shapes using their individual styles.
+    for (index, maybe_shape) in shapes.iter().enumerate() {
+        let Some(shape_obj) = maybe_shape else {
+            continue;
+        };
+        let Some(resolved) = resolve_shape(shapes, points, index) else {
+            continue;
+        };
+        let style = &shape_obj.style;
+        let is_highlighted = selection.shapes.contains(&index) || pending.shape == Some(index);
+        let show_shape = style.show_shape;
+
+        if show_shape {
+            if let ResolvedShape::Circle { center, radius } = resolved {
+                if let Some(fill) = &style.fill {
+                    ctx.set_fill_style_str(&hex_to_rgba(fill, style.fill_opacity));
+                    ctx.begin_path();
+                    let _ = ctx.arc(center.0, center.1, radius, 0.0, std::f64::consts::TAU);
+                    let _ = ctx.fill();
+                }
+            }
+        }
+
+        if is_highlighted {
+            ctx.set_stroke_style_str("rgba(245, 158, 11, 0.45)");
+            ctx.set_line_width(style.thickness + 6.0);
+            apply_line_dash(ctx, &[]);
+            ctx.set_line_cap("round");
+            ctx.set_line_join("round");
+            stroke_resolved_shape(ctx, resolved, width, height);
+        }
+
+        if show_shape {
+            apply_shape_stroke(ctx, style);
+            stroke_resolved_shape(ctx, resolved, width, height);
+            let label = shape_obj.name.trim();
+            if !label.is_empty() {
+                if let Some((label_x, label_y)) =
+                    resolved_shape_label_position(resolved, width, height)
+                {
+                    ctx.set_font("12px system-ui, -apple-system, sans-serif");
+                    ctx.set_text_align("center");
+                    ctx.set_text_baseline("middle");
+                    ctx.set_fill_style_str("#0f172a");
+                    let _ = ctx.fill_text(label, label_x, label_y);
+                }
+            }
+        }
+    }
+    reset_stroke_context(ctx);
+}
+
+fn draw_points(
+    ctx: &CanvasRenderingContext2d,
+    points: &[Option<Point>],
+    selection: &Selection,
+    pending: Pending,
+) {
+    // Draw points on top of shapes.
+    ctx.set_font("12px system-ui, -apple-system, sans-serif");
+    ctx.set_text_align("center");
+    ctx.set_text_baseline("middle");
+    for (index, maybe_point) in points.iter().enumerate() {
+        let Some(point) = maybe_point else {
+            continue;
+        };
+        let is_selected = selection.points.contains(&index);
+        let is_active = pending
+            .points
+            .iter()
+            .any(|selected| *selected == Some(index));
+        let radius = point.style.radius.max(1.0);
+
+        if is_selected || is_active {
+            ctx.begin_path();
+            let _ = ctx.arc(
+                point.x as f64,
+                point.y as f64,
+                radius + 3.5,
+                0.0,
+                std::f64::consts::TAU,
+            );
+            ctx.set_stroke_style_str(if is_selected { "#f59e0b" } else { "#93c5fd" });
+            ctx.set_line_width(2.0);
+            let _ = ctx.stroke();
+        }
+
+        if point.style.show_point {
+            ctx.begin_path();
+            let _ = ctx.arc(
+                point.x as f64,
+                point.y as f64,
+                radius,
+                0.0,
+                std::f64::consts::TAU,
+            );
+            ctx.set_fill_style_str(&normalize_hex_color(&point.style.color));
+            let _ = ctx.fill();
+        }
+
+        if point.style.show_label && !point.name.trim().is_empty() {
+            let (label_x, label_y) = point_label_center(
+                point.x as f64,
+                point.y as f64,
+                radius,
+                point.style.label_position,
+                &point.name,
+            );
+            ctx.set_fill_style_str("#0f172a");
+            let _ = ctx.fill_text(&point.name, label_x, label_y);
+        }
+    }
+}
+
+/// Region of the source canvas, in source pixel coordinates, to render.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct SourceRegion {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+}
+
+pub(crate) fn render_export_image(
+    canvas: &HtmlCanvasElement,
+    points: &[Option<Point>],
+    shapes: &[Option<ShapeObj>],
+    source_width: f64,
+    source_height: f64,
+    region: SourceRegion,
+    target_width: u32,
+    target_height: u32,
+    include_grid: bool,
+) -> bool {
+    if source_width <= 0.0
+        || source_height <= 0.0
+        || region.width <= 0.0
+        || region.height <= 0.0
+        || target_width == 0
+        || target_height == 0
+    {
+        return false;
+    }
+    canvas.set_width(target_width);
+    canvas.set_height(target_height);
+    let Some(ctx) = canvas
+        .get_context("2d")
+        .ok()
+        .flatten()
+        .and_then(|ctx| ctx.dyn_into::<CanvasRenderingContext2d>().ok())
+    else {
+        return false;
+    };
+    let _ = ctx.set_transform(1.0, 0.0, 0.0, 1.0, 0.0, 0.0);
+    ctx.set_fill_style_str("#f8fafc");
+    let _ = ctx.fill_rect(0.0, 0.0, target_width as f64, target_height as f64);
+
+    let scale_x = target_width as f64 / region.width;
+    let scale_y = target_height as f64 / region.height;
+    let _ = ctx.set_transform(
+        scale_x,
+        0.0,
+        0.0,
+        scale_y,
+        -region.x * scale_x,
+        -region.y * scale_y,
+    );
+
+    let empty_selection = Selection::default();
+    let empty_pending = Pending::default();
+    draw_background_and_shapes(
+        &ctx,
+        points,
+        shapes,
+        source_width,
+        source_height,
+        &empty_selection,
+        empty_pending,
+        include_grid,
+    );
+    draw_points(&ctx, points, &empty_selection, empty_pending);
+    true
+}
+
+pub(crate) fn render_image_data_url(
+    points: &[Option<Point>],
+    shapes: &[Option<ShapeObj>],
+    source_width: f64,
+    source_height: f64,
+    region: SourceRegion,
+    target_width: u32,
+    target_height: u32,
+    format: &str,
+    quality: f64,
+    include_grid: bool,
+) -> Option<String> {
+    let document = web_sys::window()?.document()?;
+    let canvas = document
+        .create_element("canvas")
+        .ok()?
+        .dyn_into::<HtmlCanvasElement>()
+        .ok()?;
+    if !render_export_image(
+        &canvas,
+        points,
+        shapes,
+        source_width,
+        source_height,
+        region,
+        target_width,
+        target_height,
+        include_grid,
+    ) {
+        return None;
+    }
+    if format.eq_ignore_ascii_case("jpg") || format.eq_ignore_ascii_case("jpeg") {
+        let options = js_sys::Object::new();
+        let _ = js_sys::Reflect::set(
+            &options,
+            &JsValue::from_str("quality"),
+            &JsValue::from_f64(quality.clamp(0.01, 1.0)),
+        );
+        canvas
+            .to_data_url_with_type_and_encoder_options("image/jpeg", &options)
+            .ok()
+    } else {
+        canvas.to_data_url_with_type("image/png").ok()
+    }
+}
+
 pub(crate) fn draw_canvas(
     canvas: &HtmlCanvasElement,
     points: &[Option<Point>],
@@ -149,60 +395,9 @@ pub(crate) fn draw_canvas(
     }
     let _ = ctx.set_transform(dpr, 0.0, 0.0, dpr, 0.0, 0.0);
 
-    ctx.set_fill_style_str("#f8fafc");
-    let _ = ctx.fill_rect(0.0, 0.0, width, height);
-    draw_dashed_grid(&ctx, width, height);
-
-    // Draw committed shapes using their individual styles.
-    for (index, maybe_shape) in shapes.iter().enumerate() {
-        let Some(shape_obj) = maybe_shape else {
-            continue;
-        };
-        let Some(resolved) = resolve_shape(shapes, points, index) else {
-            continue;
-        };
-        let style = &shape_obj.style;
-        let is_highlighted = selection.shapes.contains(&index) || pending.shape == Some(index);
-        let show_shape = style.show_shape;
-
-        if show_shape {
-            if let ResolvedShape::Circle { center, radius } = resolved {
-                if let Some(fill) = &style.fill {
-                    ctx.set_fill_style_str(&hex_to_rgba(fill, style.fill_opacity));
-                    ctx.begin_path();
-                    let _ = ctx.arc(center.0, center.1, radius, 0.0, std::f64::consts::TAU);
-                    let _ = ctx.fill();
-                }
-            }
-        }
-
-        if is_highlighted {
-            ctx.set_stroke_style_str("rgba(245, 158, 11, 0.45)");
-            ctx.set_line_width(style.thickness + 6.0);
-            apply_line_dash(&ctx, &[]);
-            ctx.set_line_cap("round");
-            ctx.set_line_join("round");
-            stroke_resolved_shape(&ctx, resolved, width, height);
-        }
-
-        if show_shape {
-            apply_shape_stroke(&ctx, style);
-            stroke_resolved_shape(&ctx, resolved, width, height);
-            let label = shape_obj.name.trim();
-            if !label.is_empty() {
-                if let Some((label_x, label_y)) =
-                    resolved_shape_label_position(resolved, width, height)
-                {
-                    ctx.set_font("12px system-ui, -apple-system, sans-serif");
-                    ctx.set_text_align("center");
-                    ctx.set_text_baseline("middle");
-                    ctx.set_fill_style_str("#0f172a");
-                    let _ = ctx.fill_text(label, label_x, label_y);
-                }
-            }
-        }
-    }
-    reset_stroke_context(&ctx);
+    draw_background_and_shapes(
+        &ctx, points, shapes, width, height, selection, pending, true,
+    );
 
     // Draw a preview while a construction is waiting for its next input.
     ctx.set_stroke_style_str("#93c5fd");
@@ -359,60 +554,7 @@ pub(crate) fn draw_canvas(
         }
     }
 
-    // Draw points on top of shapes.
-    ctx.set_font("12px system-ui, -apple-system, sans-serif");
-    ctx.set_text_align("center");
-    ctx.set_text_baseline("middle");
-    for (index, maybe_point) in points.iter().enumerate() {
-        let Some(point) = maybe_point else {
-            continue;
-        };
-        let is_selected = selection.points.contains(&index);
-        let is_active = pending
-            .points
-            .iter()
-            .any(|selected| *selected == Some(index));
-        let radius = point.style.radius.max(1.0);
-
-        if is_selected || is_active {
-            ctx.begin_path();
-            let _ = ctx.arc(
-                point.x as f64,
-                point.y as f64,
-                radius + 3.5,
-                0.0,
-                std::f64::consts::TAU,
-            );
-            ctx.set_stroke_style_str(if is_selected { "#f59e0b" } else { "#93c5fd" });
-            ctx.set_line_width(2.0);
-            let _ = ctx.stroke();
-        }
-
-        if point.style.show_point {
-            ctx.begin_path();
-            let _ = ctx.arc(
-                point.x as f64,
-                point.y as f64,
-                radius,
-                0.0,
-                std::f64::consts::TAU,
-            );
-            ctx.set_fill_style_str(&normalize_hex_color(&point.style.color));
-            let _ = ctx.fill();
-        }
-
-        if point.style.show_label && !point.name.trim().is_empty() {
-            let (label_x, label_y) = point_label_center(
-                point.x as f64,
-                point.y as f64,
-                radius,
-                point.style.label_position,
-                &point.name,
-            );
-            ctx.set_fill_style_str("#0f172a");
-            let _ = ctx.fill_text(&point.name, label_x, label_y);
-        }
-    }
+    draw_points(&ctx, points, selection, pending);
 
     // Draw the selection bounding box and its bottom-right scale handle.
     if mode == Mode::Select {

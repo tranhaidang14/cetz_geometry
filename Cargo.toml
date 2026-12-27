@@ -29,3 +29,7 @@ web-sys = { version = "0.3", features = [
     "PointerEvent",
     "Window",
 ] }
+[workspace]
+members = ["desktop"]
+default-members = ["."]
+resolver = "3"

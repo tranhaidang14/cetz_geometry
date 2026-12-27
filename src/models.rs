@@ -207,7 +207,7 @@ impl Default for ShapeStyle {
     fn default() -> Self {
         Self {
             stroke: "#000000".to_string(),
-            thickness: 2.0,
+            thickness: 1.0,
             dash: DashStyle::Solid,
             opacity: 1.0,
             cap: LineCap::Butt,

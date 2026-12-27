@@ -40,7 +40,7 @@
 - Export scale: `100` canvas pixels = `1` CeTZ unit (`length: 1.2cm` canvas scaling is supplied by the template).
 - Canvas Y points downward; CeTZ Y points upward. A canvas point `(x, y)` becomes `(x / 100, -(y / 100))`.
 - Point and shape styles map to CeTZ stroke/fill arguments:
-  - Default black stroke with default width is emitted compactly as `stroke: 2pt`.
+  - Default black stroke with default width is emitted compactly as `stroke: 1pt`.
   - Custom colors/opacity use `paint: ...` and `.transparentize(...)`.
   - Dash styles map to `"dashed"`, `"dotted"`, `"dash-dotted"`, or a custom tuple such as `(8pt, 4pt)`.
   - Circle fills emit `fill: ...`; unfilled circles omit/emit `none` according to the generated shape call.

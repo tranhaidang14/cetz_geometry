@@ -12,8 +12,10 @@ A browser-based plane-geometry sketchpad built with [Yew](https://yew.rs/) and r
 - **Convex polygon tool**: Connect selected points in convex-hull order.
 - **Undo**: The last 100 drawing changes are stored as snapshots and restored with `Ctrl+Z`.
 - **CeTZ/Typst export**: Copy or download generated Typst code, with an optional dashed grid limited to the visible object bounds.
+- **Image export**: Open a preview dialog with a draggable/resizable crop box to choose the canvas region, then copy the image to the clipboard or save it to a chosen folder as PNG or JPG with editable output size, resolution presets, aspect ratio lock, format, JPG quality, and optional grid.
 - **CeTZ import**: Paste exported-compatible CeTZ code to rebuild points, shapes, styles, and labels. Imported drawings are automatically centered and scaled down if they would not fit on screen.
 - **Auto-merging**: Coincident points and equivalent shapes are merged and referenced objects are remapped after edits.
+- **Desktop app**: A native wry shell embeds the compiled web app in a standalone executable with a private `app://` asset protocol.
 
 ## Quick start
 
@@ -42,6 +44,37 @@ cargo check --target wasm32-unknown-unknown
 trunk build
 ```
 
+### Desktop app (wry)
+
+The desktop wrapper in `desktop/` uses [wry](https://github.com/tauri-apps/wry) with a `tao` window. It embeds the production `dist/` output into the executable and serves it from a private `app://` protocol, so the built app runs offline without a local web server.
+
+```bash
+# Build web assets and the native desktop executable
+./scripts/build-desktop.sh
+
+# Run it (Linux/macOS)
+./target/release/cetz_geometry_desktop
+```
+
+Or run the steps manually:
+
+```bash
+trunk build --release
+cargo build --release -p cetz_geometry_desktop
+./target/release/cetz_geometry_desktop
+```
+
+Desktop prerequisites:
+
+- **Linux**: GTK 3 and WebKitGTK 4.1 development packages, `pkg-config`, and a C compiler. On Debian/Ubuntu:
+  ```bash
+  sudo apt install libgtk-3-dev libwebkit2gtk-4.1-dev libsoup-3.0-dev pkg-config build-essential
+  ```
+- **macOS**: Xcode command-line tools; WKWebView is provided by the system.
+- **Windows**: MSVC build tools and the WebView2 runtime.
+
+In the desktop app, **Copy Code** uses a clipboard bridge fallback, **Download .typ** saves `cetz-drawing.typ` to `~/Downloads`, and the image export dialog can copy the rendered PNG to the system clipboard or open a native folder picker to save `cetz-drawing.png` / `cetz-drawing.jpg` to the folder you choose. Linux folder dialogs use the desktop portal (`xdg-desktop-portal`). Development builds (`cargo run -p cetz_geometry_desktop`) enable the web inspector; run `trunk build --release` first so `dist/` exists.
+
 ## Controls
 
 | Tool | Shortcut | Description |
@@ -59,6 +92,7 @@ trunk build
 Global shortcuts:
 
 - `Delete` / `Backspace`: delete selected objects.
+- `Escape`: cancel the current construction and clear its selected points.
 - `Ctrl+Z` / `Cmd+Z`: undo the last change.
 
 Shortcuts are ignored while typing in an input or textarea.
@@ -88,6 +122,12 @@ Shortcuts are ignored while typing in an input or textarea.
 │   ├── cetz_import.rs         # Lenient CeTZ/Typst parser and importer
 │   ├── style.rs               # Color, dash, and number formatting utilities
 │   └── constants.rs           # Shared interaction/render/export constants
+├── desktop/
+│   ├── Cargo.toml             # wry + tao desktop package
+│   ├── build.rs               # Embeds dist/ assets into the executable
+│   └── src/main.rs            # Native window, app:// protocol, IPC file save
+├── scripts/
+│   └── build-desktop.sh       # Builds web assets and desktop executable
 └── docs/
     ├── USAGE.md
     ├── ARCHITECTURE.md
